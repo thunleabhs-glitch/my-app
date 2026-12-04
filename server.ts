@@ -39,11 +39,29 @@ const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'classroom-db.json');
 
-// Session signing secret: uses env var when provided, otherwise a process-scoped random 32-byte key
+const REDIS_REST_URL = (
+  process.env.SCHOOL_DB_KV_REST_API_URL ||
+  process.env.KV_REST_API_URL ||
+  process.env.UPSTASH_REDIS_REST_URL ||
+  ''
+).trim();
+
+const REDIS_REST_TOKEN = (
+  process.env.SCHOOL_DB_KV_REST_API_TOKEN ||
+  process.env.KV_REST_API_TOKEN ||
+  process.env.UPSTASH_REDIS_REST_TOKEN ||
+  ''
+).trim();
+
+const REDIS_KEY = 'classroom_db';
+
+// Session signing secret: uses env var when provided, otherwise derived from Redis token or random key
 const SESSION_SECRET: string =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0
     ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+    : REDIS_REST_TOKEN
+      ? crypto.createHash('sha256').update(`session:${REDIS_REST_TOKEN}`).digest('hex')
+      : crypto.randomBytes(32).toString('hex');
 
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
 
@@ -171,13 +189,72 @@ function createInitialSampleData(): {
   return { schools: [school], classrooms: [classroom] };
 }
 
+async function redisCommand(command: unknown[]): Promise<unknown> {
+  const res = await fetch(REDIS_REST_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${REDIS_REST_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(command),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Redis error ${res.status}: ${text}`);
+  }
+  const data = (await res.json()) as { result?: unknown; error?: string };
+  if (data.error) {
+    throw new Error(data.error);
+  }
+  return data.result ?? null;
+}
+
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 }
 
-function readDb(): DatabaseState {
+function writeDbSync(db: DatabaseState): void {
+  ensureDataDir();
+  const tmpFile = path.resolve(DATA_DIR, `classroom-db.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
+  fs.renameSync(tmpFile, DB_FILE);
+}
+
+async function writeDb(db: DatabaseState): Promise<void> {
+  if (REDIS_REST_URL && REDIS_REST_TOKEN) {
+    await redisCommand(['SET', REDIS_KEY, JSON.stringify(db)]);
+    return;
+  }
+  writeDbSync(db);
+}
+
+async function readDb(): Promise<DatabaseState> {
+  if (REDIS_REST_URL && REDIS_REST_TOKEN) {
+    const raw = await redisCommand(['GET', REDIS_KEY]);
+    if (typeof raw === 'string' && raw.length > 0) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<DatabaseState>;
+        return {
+          users: Array.isArray(parsed.users) ? parsed.users : [],
+          schools: Array.isArray(parsed.schools) ? parsed.schools : [],
+          classrooms: Array.isArray(parsed.classrooms) ? parsed.classrooms : [],
+        };
+      } catch {
+        // Initialize fresh sample data if existing data is malformed
+      }
+    }
+    const initial = createInitialSampleData();
+    const emptyDb: DatabaseState = {
+      users: [],
+      schools: initial.schools,
+      classrooms: initial.classrooms,
+    };
+    await writeDb(emptyDb);
+    return emptyDb;
+  }
+
   ensureDataDir();
   if (!fs.existsSync(DB_FILE)) {
     const initial = createInitialSampleData();
@@ -207,19 +284,12 @@ function readDb(): DatabaseState {
   }
 }
 
-function writeDbSync(db: DatabaseState): void {
-  ensureDataDir();
-  const tmpFile = path.resolve(DATA_DIR, `classroom-db.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tmpFile, DB_FILE);
-}
-
 let writeQueue: Promise<void> = Promise.resolve();
 function mutateDb<T>(fn: (db: DatabaseState) => T): Promise<T> {
-  const next = writeQueue.then(() => {
-    const db = readDb();
+  const next = writeQueue.then(async () => {
+    const db = await readDb();
     const result = fn(db);
-    writeDbSync(db);
+    await writeDb(db);
     return result;
   });
   writeQueue = next.then(
@@ -238,11 +308,11 @@ function isValidUsername(username: string): boolean {
   return /^[a-zA-Z0-9._-]{3,40}$/.test(username);
 }
 
-function requireAuth(
+async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'សូមចូលប្រើប្រាស់គណនីជាមុនសិន' });
@@ -254,14 +324,18 @@ function requireAuth(
     res.status(401).json({ error: 'សម័យប្រើប្រាស់បានផុតកំណត់ សូមចូលម្តងទៀត' });
     return;
   }
-  const db = readDb();
-  const user = db.users.find((u) => u.id === verified.sub);
-  if (!user) {
-    res.status(401).json({ error: 'គណនីមិនត្រូវបានរកឃើញទេ' });
-    return;
+  try {
+    const db = await readDb();
+    const user = db.users.find((u) => u.id === verified.sub);
+    if (!user) {
+      res.status(401).json({ error: 'គណនីមិនត្រូវបានរកឃើញទេ' });
+      return;
+    }
+    req.authUser = toPublicUser(user);
+    next();
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការទាក់ទងទៅកាន់ម៉ាស៊ីនមេ' });
   }
-  req.authUser = toPublicUser(user);
-  next();
 }
 
 function canAccessSchool(user: AuthUser, schoolId: string): boolean {
@@ -282,95 +356,99 @@ function canAccessClassroom(user: AuthUser, classroom: ClassroomRecord): boolean
   return false;
 }
 
-async function startServer(): Promise<void> {
-  const app = express();
-  app.use(express.json({ limit: '5mb' }));
+const app = express();
+app.use(express.json({ limit: '5mb' }));
 
-  // Check whether initial Super Admin setup is needed
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
-    const db = readDb();
+// Check whether initial Super Admin setup is needed
+app.get('/api/auth/status', async (_req: Request, res: Response) => {
+  try {
+    const db = await readDb();
     const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
     const hasSuperAdmin = db.users.some((u) => u.role === 'super_admin');
     res.json({
       needsSetup: !hasSuperAdmin && envPasscode.length === 0,
       envAdminConfigured: envPasscode.length > 0,
     });
-  });
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការទាក់ទងទៅកាន់ម៉ាស៊ីនមេ' });
+  }
+});
 
-  // One-time bootstrap route for the first Super Admin account
-  app.post('/api/auth/setup-admin', async (req: Request, res: Response) => {
-    const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
-    if (envPasscode.length > 0) {
-      res.status(403).json({
-        error: 'គណនីអ្នកគ្រប់គ្រងត្រូវបានកំណត់រួចហើយតាមរយៈអថេរបរិស្ថាន',
-      });
-      return;
-    }
+// One-time bootstrap route for the first Super Admin account
+app.post('/api/auth/setup-admin', async (req: Request, res: Response) => {
+  const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+  if (envPasscode.length > 0) {
+    res.status(403).json({
+      error: 'គណនីអ្នកគ្រប់គ្រងត្រូវបានកំណត់រួចហើយតាមរយៈអថេរបរិស្ថាន',
+    });
+    return;
+  }
 
-    const username = sanitizeString(req.body?.username || 'admin', 40).toLowerCase();
-    const displayName = sanitizeString(
-      req.body?.displayName || 'អ្នកគ្រប់គ្រងប្រព័ន្ធ',
-      100
-    );
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const username = sanitizeString(req.body?.username || 'admin', 40).toLowerCase();
+  const displayName = sanitizeString(
+    req.body?.displayName || 'អ្នកគ្រប់គ្រងប្រព័ន្ធ',
+    100
+  );
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!isValidUsername(username)) {
-      res.status(400).json({
-        error: 'ឈ្មោះគណនីត្រូវមាន ៣ ដល់ ៤០ តួអក្សរ (អក្សរឡាតាំង លេខ . _ -)',
-      });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({
-        error: 'ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ',
-      });
-      return;
-    }
+  if (!isValidUsername(username)) {
+    res.status(400).json({
+      error: 'ឈ្មោះគណនីត្រូវមាន ៣ ដល់ ៤០ តួអក្សរ (អក្សរឡាតាំង លេខ . _ -)',
+    });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({
+      error: 'ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ',
+    });
+    return;
+  }
 
-    try {
-      const created = await mutateDb((db) => {
-        if (db.users.some((u) => u.role === 'super_admin')) {
-          return null;
-        }
-        if (db.schools.length === 0) {
-          const initial = createInitialSampleData();
-          db.schools = initial.schools;
-          db.classrooms = initial.classrooms;
-        }
-        const adminUser: StoredUser = {
-          id: `usr-${crypto.randomUUID()}`,
-          username,
-          displayName: displayName || 'អ្នកគ្រប់គ្រងប្រព័ន្ធ',
-          role: 'super_admin',
-          passwordHash: hashPassword(password),
-          createdAt: new Date().toISOString(),
-        };
-        db.users.push(adminUser);
-        return toPublicUser(adminUser);
-      });
-
-      if (!created) {
-        res.status(409).json({ error: 'គណនីអ្នកគ្រប់គ្រងប្រព័ន្ធមានរួចហើយ' });
-        return;
+  try {
+    const created = await mutateDb((db) => {
+      if (db.users.some((u) => u.role === 'super_admin')) {
+        return null;
       }
+      if (db.schools.length === 0) {
+        const initial = createInitialSampleData();
+        db.schools = initial.schools;
+        db.classrooms = initial.classrooms;
+      }
+      const adminUser: StoredUser = {
+        id: `usr-${crypto.randomUUID()}`,
+        username,
+        displayName: displayName || 'អ្នកគ្រប់គ្រងប្រព័ន្ធ',
+        role: 'super_admin',
+        passwordHash: hashPassword(password),
+        createdAt: new Date().toISOString(),
+      };
+      db.users.push(adminUser);
+      return toPublicUser(adminUser);
+    });
 
-      const token = signToken(created);
-      res.status(201).json({ token, user: created });
-    } catch {
-      res.status(500).json({ error: 'មានបញ្ហាក្នុងការបង្កើតគណនីអ្នកគ្រប់គ្រង' });
-    }
-  });
-
-  // Login for Super Admin, School Admin, and Classroom Teacher
-  app.post('/api/auth/login', async (req: Request, res: Response) => {
-    const username = sanitizeString(req.body?.username, 40).toLowerCase();
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-    if (!username || !password) {
-      res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះគណនី និងពាក្យសម្ងាត់' });
+    if (!created) {
+      res.status(409).json({ error: 'គណនីអ្នកគ្រប់គ្រងប្រព័ន្ធមានរួចហើយ' });
       return;
     }
 
+    const token = signToken(created);
+    res.status(201).json({ token, user: created });
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការបង្កើតគណនីអ្នកគ្រប់គ្រង' });
+  }
+});
+
+// Login for Super Admin, School Admin, and Classroom Teacher
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  const username = sanitizeString(req.body?.username, 40).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!username || !password) {
+    res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះគណនី និងពាក្យសម្ងាត់' });
+    return;
+  }
+
+  try {
     const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
     if (username === 'admin' && envPasscode.length > 0) {
       if (!constantTimeEquals(password, envPasscode)) {
@@ -399,7 +477,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const db = readDb();
+    const db = await readDb();
     const user = db.users.find((u) => u.username.toLowerCase() === username);
     if (!user || !verifyPassword(password, user.passwordHash)) {
       res.status(401).json({ error: 'ឈ្មោះគណនី ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ' });
@@ -409,16 +487,20 @@ async function startServer(): Promise<void> {
     const publicUser = toPublicUser(user);
     const token = signToken(publicUser);
     res.json({ token, user: publicUser });
-  });
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការទាក់ទងទៅកាន់ម៉ាស៊ីនមេ' });
+  }
+});
 
-  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    res.json({ user: req.authUser });
-  });
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ user: req.authUser });
+});
 
-  // Bootstrap workspace data scoped strictly to the authenticated user's role & tenant
-  app.get('/api/bootstrap', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+// Bootstrap workspace data scoped strictly to the authenticated user's role & tenant
+app.get('/api/bootstrap', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
     const user = req.authUser!;
-    const db = readDb();
+    const db = await readDb();
 
     const schools = db.schools.filter((s) => canAccessSchool(user, s.id));
     const classrooms = db.classrooms.filter((c) => canAccessClassroom(user, c));
@@ -437,13 +519,60 @@ async function startServer(): Promise<void> {
     }
 
     res.json({ user, schools, classrooms, accounts });
-  });
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការទាញយកទិន្នន័យ' });
+  }
+});
 
-  // Create School (Super Admin only)
-  app.post('/api/schools', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+// Create School (Super Admin only)
+app.post('/api/schools', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser!;
+  if (user.role !== 'super_admin') {
+    res.status(403).json({ error: 'មានតែអ្នកគ្រប់គ្រងប្រព័ន្ធប៉ុណ្ណោះដែលអាចបង្កើតសាលារៀនថ្មីបាន' });
+    return;
+  }
+
+  const schoolName = sanitizeString(req.body?.schoolName, 160);
+  const village = sanitizeString(req.body?.village, 120);
+  const commune = sanitizeString(req.body?.commune, 120);
+  const district = sanitizeString(req.body?.district, 120);
+  const province = sanitizeString(req.body?.province, 120);
+
+  if (!schoolName) {
+    res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះសាលារៀន' });
+    return;
+  }
+
+  const newSchool: SchoolRecord = {
+    id: `sch-${crypto.randomUUID().slice(0, 8)}`,
+    schoolName,
+    village,
+    commune,
+    district,
+    province,
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    await mutateDb((db) => {
+      db.schools.push(newSchool);
+    });
+    res.status(201).json({ school: newSchool });
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការបង្កើតសាលារៀន' });
+  }
+});
+
+// Update School
+app.put(
+  '/api/schools/:schoolId',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
     const user = req.authUser!;
-    if (user.role !== 'super_admin') {
-      res.status(403).json({ error: 'មានតែអ្នកគ្រប់គ្រងប្រព័ន្ធប៉ុណ្ណោះដែលអាចបង្កើតសាលារៀនថ្មីបាន' });
+    const schoolId = sanitizeString(req.params.schoolId, 64);
+
+    if (!canManageSchool(user, schoolId)) {
+      res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិកែប្រែព័ត៌មានសាលារៀននេះទេ' });
       return;
     }
 
@@ -458,47 +587,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const newSchool: SchoolRecord = {
-      id: `sch-${crypto.randomUUID().slice(0, 8)}`,
-      schoolName,
-      village,
-      commune,
-      district,
-      province,
-      createdAt: new Date().toISOString(),
-    };
-
-    await mutateDb((db) => {
-      db.schools.push(newSchool);
-    });
-
-    res.status(201).json({ school: newSchool });
-  });
-
-  // Update School
-  app.put(
-    '/api/schools/:schoolId',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const user = req.authUser!;
-      const schoolId = sanitizeString(req.params.schoolId, 64);
-
-      if (!canManageSchool(user, schoolId)) {
-        res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិកែប្រែព័ត៌មានសាលារៀននេះទេ' });
-        return;
-      }
-
-      const schoolName = sanitizeString(req.body?.schoolName, 160);
-      const village = sanitizeString(req.body?.village, 120);
-      const commune = sanitizeString(req.body?.commune, 120);
-      const district = sanitizeString(req.body?.district, 120);
-      const province = sanitizeString(req.body?.province, 120);
-
-      if (!schoolName) {
-        res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះសាលារៀន' });
-        return;
-      }
-
+    try {
       const updated = await mutateDb((db) => {
         const target = db.schools.find((s) => s.id === schoolId);
         if (!target) return null;
@@ -516,21 +605,25 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ school: updated });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការកែប្រែសាលារៀន' });
     }
-  );
+  }
+);
 
-  // Delete School (Super Admin only)
-  app.delete(
-    '/api/schools/:schoolId',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const user = req.authUser!;
-      if (user.role !== 'super_admin') {
-        res.status(403).json({ error: 'មានតែអ្នកគ្រប់គ្រងប្រព័ន្ធប៉ុណ្ណោះដែលអាចលុបសាលារៀនបាន' });
-        return;
-      }
+// Delete School (Super Admin only)
+app.delete(
+  '/api/schools/:schoolId',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.authUser!;
+    if (user.role !== 'super_admin') {
+      res.status(403).json({ error: 'មានតែអ្នកគ្រប់គ្រងប្រព័ន្ធប៉ុណ្ណោះដែលអាចលុបសាលារៀនបាន' });
+      return;
+    }
 
-      const schoolId = sanitizeString(req.params.schoolId, 64);
+    const schoolId = sanitizeString(req.params.schoolId, 64);
+    try {
       const removed = await mutateDb((db) => {
         const exists = db.schools.some((s) => s.id === schoolId);
         if (!exists) return false;
@@ -546,36 +639,40 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការលុបសាលារៀន' });
     }
-  );
+  }
+);
 
-  // Create Classroom inside a School
-  app.post(
-    '/api/schools/:schoolId/classrooms',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const user = req.authUser!;
-      const schoolId = sanitizeString(req.params.schoolId, 64);
+// Create Classroom inside a School
+app.post(
+  '/api/schools/:schoolId/classrooms',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.authUser!;
+    const schoolId = sanitizeString(req.params.schoolId, 64);
 
-      if (!canManageSchool(user, schoolId)) {
-        res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិបង្កើតថ្នាក់រៀនក្នុងសាលានេះទេ' });
-        return;
-      }
+    if (!canManageSchool(user, schoolId)) {
+      res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិបង្កើតថ្នាក់រៀនក្នុងសាលានេះទេ' });
+      return;
+    }
 
-      const gradeLevel = sanitizeString(req.body?.gradeLevel, 80);
-      const academicYear = sanitizeString(req.body?.academicYear || '២០២៥ - ២០២៦', 60);
-      const teacherName = sanitizeString(req.body?.teacherName, 120);
-      const refYearRaw = Number(req.body?.referenceYearForAge);
-      const referenceYearForAge =
-        Number.isInteger(refYearRaw) && refYearRaw >= 2020 && refYearRaw <= 2040
-          ? refYearRaw
-          : 2026;
+    const gradeLevel = sanitizeString(req.body?.gradeLevel, 80);
+    const academicYear = sanitizeString(req.body?.academicYear || '២០២៥ - ២០២៦', 60);
+    const teacherName = sanitizeString(req.body?.teacherName, 120);
+    const refYearRaw = Number(req.body?.referenceYearForAge);
+    const referenceYearForAge =
+      Number.isInteger(refYearRaw) && refYearRaw >= 2020 && refYearRaw <= 2040
+        ? refYearRaw
+        : 2026;
 
-      if (!gradeLevel) {
-        res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះ ឬកម្រិតថ្នាក់រៀន' });
-        return;
-      }
+    if (!gradeLevel) {
+      res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះ ឬកម្រិតថ្នាក់រៀន' });
+      return;
+    }
 
+    try {
       const created = await mutateDb((db) => {
         const schoolExists = db.schools.some((s) => s.id === schoolId);
         if (!schoolExists) return null;
@@ -602,31 +699,35 @@ async function startServer(): Promise<void> {
       }
 
       res.status(201).json({ classroom: created });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការបង្កើតថ្នាក់រៀន' });
     }
-  );
+  }
+);
 
-  // Update Classroom metadata
-  app.put(
-    '/api/classrooms/:classroomId',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const user = req.authUser!;
-      const classroomId = sanitizeString(req.params.classroomId, 64);
+// Update Classroom metadata
+app.put(
+  '/api/classrooms/:classroomId',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.authUser!;
+    const classroomId = sanitizeString(req.params.classroomId, 64);
 
-      const gradeLevel = sanitizeString(req.body?.gradeLevel, 80);
-      const academicYear = sanitizeString(req.body?.academicYear, 60);
-      const teacherName = sanitizeString(req.body?.teacherName, 120);
-      const refYearRaw = Number(req.body?.referenceYearForAge);
-      const referenceYearForAge =
-        Number.isInteger(refYearRaw) && refYearRaw >= 2020 && refYearRaw <= 2040
-          ? refYearRaw
-          : 2026;
+    const gradeLevel = sanitizeString(req.body?.gradeLevel, 80);
+    const academicYear = sanitizeString(req.body?.academicYear, 60);
+    const teacherName = sanitizeString(req.body?.teacherName, 120);
+    const refYearRaw = Number(req.body?.referenceYearForAge);
+    const referenceYearForAge =
+      Number.isInteger(refYearRaw) && refYearRaw >= 2020 && refYearRaw <= 2040
+        ? refYearRaw
+        : 2026;
 
-      if (!gradeLevel) {
-        res.status(400).json({ error: 'សូមបញ្ចូលកម្រិតថ្នាក់រៀន' });
-        return;
-      }
+    if (!gradeLevel) {
+      res.status(400).json({ error: 'សូមបញ្ចូលកម្រិតថ្នាក់រៀន' });
+      return;
+    }
 
+    try {
       const result = await mutateDb((db) => {
         const target = db.classrooms.find((c) => c.id === classroomId);
         if (!target) return { status: 404 as const };
@@ -649,33 +750,37 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ classroom: result.classroom });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការកែប្រែថ្នាក់រៀន' });
     }
-  );
+  }
+);
 
-  // Save Classroom Data (students, scores, attendance)
-  app.put(
-    '/api/classrooms/:classroomId/data',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const user = req.authUser!;
-      const classroomId = sanitizeString(req.params.classroomId, 64);
+// Save Classroom Data (students, scores, attendance)
+app.put(
+  '/api/classrooms/:classroomId/data',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.authUser!;
+    const classroomId = sanitizeString(req.params.classroomId, 64);
 
-      const { students, scores, attendance } = req.body as {
-        students?: unknown;
-        scores?: unknown;
-        attendance?: unknown;
-      };
+    const { students, scores, attendance } = req.body as {
+      students?: unknown;
+      scores?: unknown;
+      attendance?: unknown;
+    };
 
-      if (
-        (students !== undefined && !Array.isArray(students)) ||
-        (scores !== undefined && (typeof scores !== 'object' || scores === null || Array.isArray(scores))) ||
-        (attendance !== undefined &&
-          (typeof attendance !== 'object' || attendance === null || Array.isArray(attendance)))
-      ) {
-        res.status(400).json({ error: 'ទម្រង់ទិន្នន័យថ្នាក់រៀនមិនត្រឹមត្រូវទេ' });
-        return;
-      }
+    if (
+      (students !== undefined && !Array.isArray(students)) ||
+      (scores !== undefined && (typeof scores !== 'object' || scores === null || Array.isArray(scores))) ||
+      (attendance !== undefined &&
+        (typeof attendance !== 'object' || attendance === null || Array.isArray(attendance)))
+    ) {
+      res.status(400).json({ error: 'ទម្រង់ទិន្នន័យថ្នាក់រៀនមិនត្រឹមត្រូវទេ' });
+      return;
+    }
 
+    try {
       const result = await mutateDb((db) => {
         const target = db.classrooms.find((c) => c.id === classroomId);
         if (!target) return { status: 404 as const };
@@ -703,17 +808,21 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការរក្សាទុកទិន្នន័យថ្នាក់រៀន' });
     }
-  );
+  }
+);
 
-  // Delete Classroom
-  app.delete(
-    '/api/classrooms/:classroomId',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const user = req.authUser!;
-      const classroomId = sanitizeString(req.params.classroomId, 64);
+// Delete Classroom
+app.delete(
+  '/api/classrooms/:classroomId',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.authUser!;
+    const classroomId = sanitizeString(req.params.classroomId, 64);
 
+    try {
       const result = await mutateDb((db) => {
         const target = db.classrooms.find((c) => c.id === classroomId);
         if (!target) return { status: 404 as const };
@@ -734,51 +843,55 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការលុបថ្នាក់រៀន' });
     }
-  );
+  }
+);
 
-  // Create School Account or Classroom Account
-  app.post('/api/accounts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'super_admin' && actor.role !== 'school_admin') {
-      res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិបង្កើតគណនីទេ' });
-      return;
-    }
+// Create School Account or Classroom Account
+app.post('/api/accounts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const actor = req.authUser!;
+  if (actor.role !== 'super_admin' && actor.role !== 'school_admin') {
+    res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិបង្កើតគណនីទេ' });
+    return;
+  }
 
-    const username = sanitizeString(req.body?.username, 40).toLowerCase();
-    const displayName = sanitizeString(req.body?.displayName, 120);
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const role = req.body?.role as UserRole;
-    const schoolId = sanitizeString(req.body?.schoolId, 64);
-    const classroomId = sanitizeString(req.body?.classroomId, 64);
+  const username = sanitizeString(req.body?.username, 40).toLowerCase();
+  const displayName = sanitizeString(req.body?.displayName, 120);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const role = req.body?.role as UserRole;
+  const schoolId = sanitizeString(req.body?.schoolId, 64);
+  const classroomId = sanitizeString(req.body?.classroomId, 64);
 
-    if (!isValidUsername(username)) {
-      res.status(400).json({
-        error: 'ឈ្មោះគណនីត្រូវមាន ៣ ដល់ ៤០ តួអក្សរ (អក្សរឡាតាំង លេខ . _ -)',
+  if (!isValidUsername(username)) {
+    res.status(400).json({
+      error: 'ឈ្មោះគណនីត្រូវមាន ៣ ដល់ ៤០ តួអក្សរ (អក្សរឡាតាំង លេខ . _ -)',
+    });
+    return;
+  }
+  if (!displayName) {
+    res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះអ្នកប្រើប្រាស់' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ' });
+    return;
+  }
+  if (role !== 'school_admin' && role !== 'classroom_teacher') {
+    res.status(400).json({ error: 'ប្រភេទគណនីមិនត្រឹមត្រូវទេ' });
+    return;
+  }
+  if (actor.role === 'school_admin') {
+    if (role !== 'classroom_teacher' || schoolId !== actor.schoolId) {
+      res.status(403).json({
+        error: 'គណនីសាលារៀនអាចបង្កើតបានតែគណនីថ្នាក់រៀនក្នុងសាលារបស់ខ្លួនប៉ុណ្ណោះ',
       });
       return;
     }
-    if (!displayName) {
-      res.status(400).json({ error: 'សូមបញ្ចូលឈ្មោះអ្នកប្រើប្រាស់' });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ' });
-      return;
-    }
-    if (role !== 'school_admin' && role !== 'classroom_teacher') {
-      res.status(400).json({ error: 'ប្រភេទគណនីមិនត្រឹមត្រូវទេ' });
-      return;
-    }
-    if (actor.role === 'school_admin') {
-      if (role !== 'classroom_teacher' || schoolId !== actor.schoolId) {
-        res.status(403).json({
-          error: 'គណនីសាលារៀនអាចបង្កើតបានតែគណនីថ្នាក់រៀនក្នុងសាលារបស់ខ្លួនប៉ុណ្ណោះ',
-        });
-        return;
-      }
-    }
+  }
 
+  try {
     const outcome = await mutateDb((db) => {
       if (db.users.some((u) => u.username.toLowerCase() === username)) {
         return { error: 'ឈ្មោះគណនីនេះមានរួចហើយ សូមជ្រើសរើសឈ្មោះផ្សេង', status: 409 as const };
@@ -818,22 +931,26 @@ async function startServer(): Promise<void> {
     }
 
     res.status(201).json({ account: outcome.account });
-  });
+  } catch {
+    res.status(500).json({ error: 'មានបញ្ហាក្នុងការបង្កើតគណនី' });
+  }
+});
 
-  // Reset password for an account
-  app.put(
-    '/api/accounts/:userId/password',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const actor = req.authUser!;
-      const userId = sanitizeString(req.params.userId, 64);
-      const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+// Reset password for an account
+app.put(
+  '/api/accounts/:userId/password',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    const userId = sanitizeString(req.params.userId, 64);
+    const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
-      if (newPassword.length < 6 || newPassword.length > 128) {
-        res.status(400).json({ error: 'ពាក្យសម្ងាត់ថ្មីត្រូវមានយ៉ាងតិច ៦ តួអក្សរ' });
-        return;
-      }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      res.status(400).json({ error: 'ពាក្យសម្ងាត់ថ្មីត្រូវមានយ៉ាងតិច ៦ តួអក្សរ' });
+      return;
+    }
 
+    try {
       const outcome = await mutateDb((db) => {
         const target = db.users.find((u) => u.id === userId);
         if (!target) return { status: 404 as const };
@@ -861,22 +978,26 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការផ្លាស់ប្តូរពាក្យសម្ងាត់' });
     }
-  );
+  }
+);
 
-  // Delete an account
-  app.delete(
-    '/api/accounts/:userId',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const actor = req.authUser!;
-      const userId = sanitizeString(req.params.userId, 64);
+// Delete an account
+app.delete(
+  '/api/accounts/:userId',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    const userId = sanitizeString(req.params.userId, 64);
 
-      if (actor.id === userId) {
-        res.status(400).json({ error: 'មិនអាចលុបគណនីដែលកំពុងប្រើប្រាស់ផ្ទាល់បានទេ' });
-        return;
-      }
+    if (actor.id === userId) {
+      res.status(400).json({ error: 'មិនអាចលុបគណនីដែលកំពុងប្រើប្រាស់ផ្ទាល់បានទេ' });
+      return;
+    }
 
+    try {
       const outcome = await mutateDb((db) => {
         const target = db.users.find((u) => u.id === userId);
         if (!target) return { status: 404 as const };
@@ -903,25 +1024,29 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការលុបគណនី' });
     }
-  );
+  }
+);
 
-  // Save linked Google Sheet Master Data reference for a School
-  app.put(
-    '/api/schools/:schoolId/master-sheet',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const actor = req.authUser!;
-      const schoolId = sanitizeString(req.params.schoolId, 64);
+// Save linked Google Sheet Master Data reference for a School
+app.put(
+  '/api/schools/:schoolId/master-sheet',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    const schoolId = sanitizeString(req.params.schoolId, 64);
 
-      if (!canManageSchool(actor, schoolId)) {
-        res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិភ្ជាប់ Google Sheet សម្រាប់សាលានេះទេ' });
-        return;
-      }
+    if (!canManageSchool(actor, schoolId)) {
+      res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិភ្ជាប់ Google Sheet សម្រាប់សាលានេះទេ' });
+      return;
+    }
 
-      const masterSheetId = sanitizeString(req.body?.masterSheetId, 160);
-      const masterSheetTitle = sanitizeString(req.body?.masterSheetTitle, 200);
+    const masterSheetId = sanitizeString(req.body?.masterSheetId, 160);
+    const masterSheetTitle = sanitizeString(req.body?.masterSheetTitle, 200);
 
+    try {
       const updated = await mutateDb((db) => {
         const school = db.schools.find((s) => s.id === schoolId);
         if (!school) return null;
@@ -936,27 +1061,31 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ school: updated });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការភ្ជាប់ Google Sheet' });
     }
-  );
+  }
+);
 
-  // Import Master Data pulled from Google Sheets (scoped strictly to actor role & school)
-  app.post(
-    '/api/master-sync/import',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const actor = req.authUser!;
-      if (actor.role !== 'super_admin' && actor.role !== 'school_admin') {
-        res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិនាំចូល Master Data កម្រិតសាលាទេ' });
-        return;
-      }
+// Import Master Data pulled from Google Sheets (scoped strictly to actor role & school)
+app.post(
+  '/api/master-sync/import',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.authUser!;
+    if (actor.role !== 'super_admin' && actor.role !== 'school_admin') {
+      res.status(403).json({ error: 'អ្នកមិនមានសិទ្ធិនាំចូល Master Data កម្រិតសាលាទេ' });
+      return;
+    }
 
-      const incomingSchools = Array.isArray(req.body?.schools)
-        ? (req.body.schools as Partial<SchoolRecord>[])
-        : [];
-      const incomingClassrooms = Array.isArray(req.body?.classrooms)
-        ? (req.body.classrooms as Partial<ClassroomRecord>[])
-        : [];
+    const incomingSchools = Array.isArray(req.body?.schools)
+      ? (req.body.schools as Partial<SchoolRecord>[])
+      : [];
+    const incomingClassrooms = Array.isArray(req.body?.classrooms)
+      ? (req.body.classrooms as Partial<ClassroomRecord>[])
+      : [];
 
+    try {
       const outcome = await mutateDb((db) => {
         let schoolsUpserted = 0;
         let classroomsUpserted = 0;
@@ -1066,9 +1195,13 @@ async function startServer(): Promise<void> {
       });
 
       res.json({ ok: true, ...outcome });
+    } catch {
+      res.status(500).json({ error: 'មានបញ្ហាក្នុងការនាំចូល Master Data' });
     }
-  );
+  }
+);
 
+async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1089,7 +1222,11 @@ async function startServer(): Promise<void> {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+export default app;
