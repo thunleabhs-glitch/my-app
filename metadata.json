@@ -1,0 +1,6 @@
+{
+  "name": "ប្រព័ន្ធគ្រប់គ្រងថ្នាក់រៀនបឋមសិក្សា",
+  "description": "កម្មវិធីគ្រប់គ្រងថ្នាក់រៀនបឋមសិក្សា៖ ចុះឈ្មោះសិស្ស ចុះវត្តមាន បញ្ចូលពិន្ទុ តារាងមធ្យមភាគ តារាងកិត្តិយស របាយការណ៍ស្ថិតិ និងនាំចូល/ទាញចេញជា Excel",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
