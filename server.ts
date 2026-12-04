@@ -3,12 +3,6 @@ import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import {
-  DEFAULT_ATTENDANCE,
-  DEFAULT_CLASS_CONFIG,
-  DEFAULT_SCORES,
-  DEFAULT_STUDENTS,
-} from './src/data/defaultData.ts';
 import type {
   AttendanceBook,
   AuthUser,
@@ -165,24 +159,24 @@ function createInitialSampleData(): {
 
   const school: SchoolRecord = {
     id: sampleSchoolId,
-    schoolName: DEFAULT_CLASS_CONFIG.schoolName,
-    village: DEFAULT_CLASS_CONFIG.village,
-    commune: DEFAULT_CLASS_CONFIG.commune,
-    district: DEFAULT_CLASS_CONFIG.district,
-    province: DEFAULT_CLASS_CONFIG.province,
+    schoolName: 'សាលាបឋមសិក្សាគំរូ',
+    village: '',
+    commune: '',
+    district: '',
+    province: '',
     createdAt: now,
   };
 
   const classroom: ClassroomRecord = {
     id: sampleClassroomId,
     schoolId: sampleSchoolId,
-    gradeLevel: DEFAULT_CLASS_CONFIG.gradeLevel,
-    academicYear: DEFAULT_CLASS_CONFIG.academicYear,
-    referenceYearForAge: DEFAULT_CLASS_CONFIG.referenceYearForAge,
-    teacherName: DEFAULT_CLASS_CONFIG.teacherName,
-    students: DEFAULT_STUDENTS,
-    scores: DEFAULT_SCORES,
-    attendance: DEFAULT_ATTENDANCE,
+    gradeLevel: 'ថ្នាក់ទី ៤ ក',
+    academicYear: '២០២៥ - ២០២៦',
+    referenceYearForAge: 2026,
+    teacherName: 'គ្រូបន្ទុកថ្នាក់',
+    students: [],
+    scores: {},
+    attendance: {},
     createdAt: now,
   };
 
